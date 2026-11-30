@@ -16,7 +16,26 @@
 <meta name="apple-mobile-web-app-title" content="Trains">
 <meta name="apple-mobile-web-app-status-bar-style" content="default">
 <link rel="stylesheet" href="/vendor/maplibre-gl/dist/maplibre-gl.css">
+<link rel="preconnect" href="https://tiles.openfreemap.org" crossorigin>
+<link rel="modulepreload" href="/vendor/maplibre-gl/dist/maplibre-gl.mjs">
+<link rel="modulepreload" href="/lib/motion.js">
 <script src="/config.js"></script>
+<script>
+// Ask the live server for everything the first screen needs right now, while MapLibre (1 MB) is still
+// downloading, instead of one request after another once the map has loaded. The module below picks
+// these up; anything that failed here comes back as null and is simply requested again there.
+(() => {
+  const api = String(window.TRAINS_CONFIG?.apiBase ?? '').replace(/\/+$/, '');
+  let theme = null; try { theme = localStorage.getItem('trains-theme'); } catch {}
+  theme ||= matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
+  const json = (path, opt) => fetch(api + path, opt).then((r) => (r.ok ? r.json() : null)).catch(() => null);
+  window.__early = { theme,
+    style: json('/style.json' + (theme === 'dark' ? '?theme=dark' : '')),
+    routes: json('/api/routes'), stations: json('/api/stations'),
+    // the snapshot carries the server's clock: note when it arrived, since it is used a moment later
+    snapshot: json('/api/snapshot', { cache: 'no-store' }).then((snap) => snap && { snap, at: Date.now() }) };
+})();
+</script>
 <style>
   :root { --bg:#f3f1ec; --panel:#ffffff; --line:#ebebeb; --soft:#f6f6f4; --text:#111111; --dim:#8a8d93; --ontime:#2f9e44; --late:#e8890c; --bad:#e03131; --sched:#8a8d93;
     --shadow: 0 1px 2px rgba(0,0,0,.06), 0 8px 28px rgba(0,0,0,.12); --mono: "SF Mono", ui-monospace, Menlo, monospace; }
@@ -166,11 +185,14 @@ import { distanceAt, smoothStep } from '/lib/motion.js';
 // Where the live server is. Empty means this same origin (the server serves this page in development);
 // on Vercel, /config.js is generated at build time from TRAINS_API_URL.
 const API = String(window.TRAINS_CONFIG?.apiBase ?? '').replace(/\/+$/, '');
-const LIVE_URL = (API || location.origin).replace(/^http/, 'ws') + '/live';
+// snapshot=0: the page has just fetched /api/snapshot, so the socket need not send the same 250 kB again
+const LIVE_URL = (API || location.origin).replace(/^http/, 'ws') + '/live?snapshot=0';
+const early = window.__early ?? {}; window.__early = null;
+const getJson = (path, opt) => fetch(API + path, opt).then((r) => { if (!r.ok) throw new Error(r.status); return r.json(); });
 
 maplibregl.addProtocol('pmtiles', new Protocol().tile);
 // light or dark: the reader's last choice, else the system setting
-let theme = localStorage.getItem('trains-theme') || (matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light');
+let theme = early.theme || localStorage.getItem('trains-theme') || (matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light');
 document.body.classList.toggle('dark', theme === 'dark');
 // the browser/status bar follows the map theme the reader picked, not only the system setting
 const paintChrome = () => document.querySelectorAll('meta[name="theme-color"]').forEach((m) => m.setAttribute('content', theme === 'dark' ? '#1b1c20' : '#f3f1ec'));
@@ -181,9 +203,11 @@ const THEMES = {
   light: { stationFill: '#ffffff', stationEdge: '#6f7278', stationLabel: '#4a4d52', labelHalo: '#f3f1ec', trainLabel: '#111111', trainHalo: '#ffffff', trail: '60,64,70', trailAlpha: 0.45, glow: 0.07, hollow: '#ffffff' },
   dark: { stationFill: '#1b1c20', stationEdge: '#a3a6ad', stationLabel: '#b7bac1', labelHalo: '#1b1c20', trainLabel: '#f1f2f4', trainHalo: '#1b1c20', trail: '225,228,234', trailAlpha: 0.5, glow: 0.16, hollow: '#1b1c20' },
 };
-const map = new maplibregl.Map({ container: 'map', style: styleUrl(), center: [-73.9, 40.85], zoom: 7.2, attributionControl: { compact: false } });
+// the style was requested while MapLibre downloaded; if that failed, MapLibre fetches it itself
+const map = new maplibregl.Map({ container: 'map', style: (await early.style) ?? styleUrl(), center: [-73.9, 40.85], zoom: 7.2, attributionControl: { compact: false } });
 window.__map = map;
 window.__trains = () => trains;
+window.__shapesPending = () => pending.size + (trains.size ? 0 : 1);
 
 // ---- geometry ----
 function decode(s) { const out = []; let i = 0, lat = 0, lon = 0;
@@ -232,29 +256,71 @@ const TRAIL_S = 180;
 const trailBack = (tr, s) => (s.status === 'enroute' && s.speedMps > 1 ? s.speedMps * TRAIL_S : 0);
 
 // ---- state ----
-const lines = new Map(); const pending = new Set();
+// Track geometry: `shapeCoords` holds decoded coordinates as they arrive; the measured line (with the
+// running distance along it) is built the first time a train needs it.
+const shapeCoords = new Map(), lines = new Map(), pending = new Set();
+function lineOf(key) {
+  let l = lines.get(key);
+  if (!l) { const c = shapeCoords.get(key); if (!c) return undefined; lines.set(key, l = line(c)); shapeCoords.delete(key); }
+  return l;
+}
+const haveShape = (key) => lines.has(key) || shapeCoords.has(key);
 const trains = new Map(); // id -> { s: summary, shown: d, fade }
 let clockOffset = 0; // serverTime - Date.now()
 let frozenAt = null; // offline: hold trains where the last snapshot put them instead of running them on
 const now = () => frozenAt ?? Date.now() + clockOffset;
 let selected = null;
+let dirty = true; // something other than train movement changed what the map should show
 
-// Track geometry is fetched a few at a time: hundreds of parallel requests make the browser
-// refuse some (ERR_INSUFFICIENT_RESOURCES), and a train without its track cannot glide.
-const shapeQueue = []; let shapesInFlight = 0; const SHAPE_PARALLEL = 6;
+// Track geometry for every train on the map is fetched in one request (it used to be one request per
+// line, about a hundred on a first visit). Each line is also kept in the browser's cache storage, keyed
+// by the version of the route build, so later visits and the offline app need no request at all.
+const shapeQueue = []; let pumping = false; const SHAPE_BATCH = 150; // the server takes up to 200 per request
+// `routesVersion` names the server's route build (from the snapshot, which is always fresh). Geometry from
+// any other build is never mixed in: a train's distance along its line only means something on that build's line.
+let routesVersion = null, overview = null, routesSeeded; const seeded = new Promise((res) => { routesSeeded = res; });
+function setRoutesVersion(v) {
+  if (!v || v === routesVersion) return;
+  if (routesVersion) { lines.clear(); shapeCoords.clear(); pending.clear(); shapeQueue.length = 0; } // the server was redeployed with new routes
+  routesVersion = v;
+}
 function ensureShape(key) {
-  if (!key || lines.has(key) || pending.has(key)) return; pending.add(key); shapeQueue.push(key); pumpShapes();
+  if (!key || haveShape(key) || pending.has(key)) return; pending.add(key); shapeQueue.push(key); pumpShapes();
 }
-function pumpShapes() {
-  while (shapesInFlight < SHAPE_PARALLEL && shapeQueue.length) {
-    const key = shapeQueue.shift(); shapesInFlight++;
-    fetch(API + '/api/shapes/' + encodeURIComponent(key)).then((r) => { if (!r.ok) throw new Error(r.status); return r.json(); })
-      .then((r) => { lines.set(key, line(decode(r.polyline))); pending.delete(key); })
-      .catch(() => setTimeout(() => { pending.delete(key); ensureShape(key); }, 3000)) // retry later
-      .finally(() => { shapesInFlight--; pumpShapes(); });
+const shapeUrl = (key) => '/api/shapes/' + encodeURIComponent(key);
+async function shapeStore() {
+  if (!routesVersion || !('caches' in window)) return null;
+  try {
+    const name = 'trains-shapes-' + routesVersion;
+    for (const k of await caches.keys()) if (k.startsWith('trains-shapes-') && k !== name) caches.delete(k); // geometry from an older route build
+    return await caches.open(name);
+  } catch { return null; }
+}
+async function loadShapes(keys) {
+  const out = new Map(), store = await shapeStore(); let miss = keys;
+  if (store) { miss = []; await Promise.all(keys.map(async (k) => { const hit = await store.match(shapeUrl(k)).catch(() => null); if (hit) out.set(k, (await hit.json()).polyline); else miss.push(k); })); }
+  if (miss.length) {
+    const r = await getJson('/api/shapes?keys=' + miss.map(encodeURIComponent).join(','));
+    for (const sh of r.shapes) { out.set(sh.key, sh.polyline); store?.put(shapeUrl(sh.key), new Response(JSON.stringify(sh), { headers: { 'Content-Type': 'application/json' } })).catch(() => {}); }
   }
+  return out;
 }
-function applyTrains(list) { for (const s of list) { const t = trains.get(s.id); if (t) t.s = s; else trains.set(s.id, { s, shown: null }); ensureShape(s.shape); } }
+async function pumpShapes() {
+  if (pumping) return; pumping = true;
+  await seeded; // the network map's own lines cover a quarter of what trains need; don't ask for those twice
+  if (overview?.version === routesVersion) for (const [k, c] of overview.coords) if (!haveShape(k)) shapeCoords.set(k, c);
+  while (shapeQueue.length) {
+    const keys = shapeQueue.splice(0, SHAPE_BATCH).filter((k) => !haveShape(k) || !pending.delete(k));
+    if (!keys.length) continue;
+    try {
+      const got = await loadShapes(keys);
+      for (const [k, poly] of got) { shapeCoords.set(k, decode(poly)); pending.delete(k); }
+      dirty = true;
+    } catch { setTimeout(() => { for (const k of keys) { pending.delete(k); ensureShape(k); } }, 3000); } // retry later
+  }
+  pumping = false;
+}
+function applyTrains(list) { for (const s of list) { const t = trains.get(s.id); if (t) t.s = s; else trains.set(s.id, { s, shown: null }); ensureShape(s.shape); } dirty = true; }
 const lateClass = (s) => s.status === 'cancelled' ? 'bad' : s.source === 'scheduled' ? 'sched' : s.delaySec == null ? 'sched' : s.delaySec >= 900 ? 'bad' : s.delaySec >= 300 ? 'late' : 'ontime';
 const STATUS_COLOR = { ontime: '#3fb950', late: '#f0a33a', bad: '#f85149', sched: '#7d8a99' };
 
@@ -266,20 +332,21 @@ const STATUS_COLOR = { ontime: '#3fb950', late: '#f0a33a', bad: '#f85149', sched
 let ws = null, retry = null, backoff = 3000;
 const modeEl = document.getElementById('mode');
 function setMode(text, stale) { modeEl.textContent = text; document.body.classList.toggle('stale', !!stale); }
-async function boot() {
+async function boot(prefetched) {
   clearTimeout(retry); retry = null;
-  let snap;
+  let snap, at;
   try {
-    const r = await fetch(API + '/api/snapshot', { cache: 'no-store' });
-    if (!r.ok) throw new Error(r.status);
-    snap = await r.json();
+    const pre = await prefetched; // the copy requested as the page started, on first load only
+    if (pre) ({ snap, at } = pre);
+    else { snap = await getJson('/api/snapshot', { cache: 'no-store' }); at = Date.now(); }
   } catch { setMode('· offline', true); scheduleBoot(); return; }
   const cachedAt = Number(snap.__cachedAt) || 0; // set by the service worker when it answered offline
   frozenAt = cachedAt ? snap.serverTime : null;
-  if (!cachedAt) clockOffset = snap.serverTime - Date.now();
+  if (!cachedAt) clockOffset = snap.serverTime - at;
+  setRoutesVersion(snap.routesVersion);
   if (cachedAt) { applyTrains(snap.trains); renderTicker(snap.events); setMode('· offline, as of ' + hm(cachedAt), true); scheduleBoot(); return; }
   setMode(snap.demo ? '· demo replay' : '· live');
-  applyTrains(snap.trains); for (const id of trains.keys()) if (!snap.trains.some((t) => t.id === id)) trains.delete(id);
+  applyTrains(snap.trains); const live = new Set(snap.trains.map((t) => t.id)); for (const id of trains.keys()) if (!live.has(id)) trains.delete(id);
   renderTicker(snap.events);
   if (document.hidden) return; // went to the background while loading; visibilitychange reconnects
   openSocket();
@@ -290,7 +357,7 @@ function openSocket() {
   sock.onopen = () => { backoff = 3000; };
   sock.onmessage = (m) => { const msg = JSON.parse(m.data);
     if (msg.serverTime) clockOffset = msg.serverTime - Date.now();
-    if (msg.type === 'trains') { applyTrains(msg.trains); for (const id of msg.removed) trains.delete(id); if (selected?.type === 'train') refreshPanel(); }
+    if (msg.type === 'trains') { applyTrains(msg.trains); for (const id of msg.removed) trains.delete(id); if (selected?.type === 'train' && selected.id.startsWith(msg.operator + ':')) refreshPanel(); }
     if (msg.type === 'event') pushEvent(msg.event);
   };
   sock.onclose = () => { if (ws !== sock) return; ws = null; if (!document.hidden) { setMode('· reconnecting', true); scheduleBoot(); } };
@@ -328,61 +395,105 @@ function addAppLayers() {
     paint: { 'icon-opacity': ['get', 'opacity'] } });
   map.addLayer({ id: 'train-label', type: 'symbol', source: 'live-trains', minzoom: 10, layout: { 'text-field': ['get', 'label'], 'text-font': ['Noto Sans Regular'], 'text-size': 10, 'text-offset': [0, -1.6], 'text-allow-overlap': false }, paint: { 'text-color': T.trainLabel, 'text-halo-color': T.trainHalo, 'text-halo-width': 1.2 } });
 }
-map.on('load', async () => {
-  const ov = await fetch(API + '/api/routes').then((r) => r.json());
-  routesData = { type: 'FeatureCollection', features: ov.routes.map((r) => ({ type: 'Feature', properties: { color: r.color, operator: r.operator }, geometry: { type: 'LineString', coordinates: decode(r.polyline) } })) };
-  const stations = await fetch(API + '/api/stations').then((r) => r.json());
+// Startup runs in parallel: trains (and the track they need) are requested at once, the route lines and
+// stations are already on their way, and the app's layers go on as soon as the style is in, without
+// waiting for the street map's tiles to finish drawing.
+async function loadJson(path, pre) {
+  let data = await pre;
+  for (let wait = 2000; !data; wait = Math.min(30000, wait * 2)) {
+    try { data = await getJson(path); } catch { await new Promise((res) => setTimeout(res, wait)); }
+  }
+  return data;
+}
+async function start() {
+  const styleReady = map.isStyleLoaded() ? Promise.resolve() : new Promise((res) => map.once('style.load', res));
+  const booted = boot(early.snapshot);
+  const [ov, stations] = await Promise.all([loadJson('/api/routes', early.routes), loadJson('/api/stations', early.stations)]);
+  overview = { version: ov.version, coords: new Map() };
+  routesData = { type: 'FeatureCollection', features: ov.routes.map((r) => { const coordinates = decode(r.polyline); overview.coords.set(r.key, coordinates);
+    return { type: 'Feature', properties: { color: r.color, operator: r.operator }, geometry: { type: 'LineString', coordinates } }; }) };
+  routesSeeded();
   stationsData = { type: 'FeatureCollection', features: stations.stations.map((s) => ({ type: 'Feature', properties: { id: s.id, name: s.name, n: s.operators.length }, geometry: { type: 'Point', coordinates: [s.lon, s.lat] } })) };
+  await styleReady;
   addAppLayers();
   map.on('styleimagemissing', (e) => { if (e.id.startsWith('train|')) addTrainIcon(e.id); });
   // layer event handlers are kept by the map, so they survive a theme switch
   map.on('click', 'train-dot', (e) => openTrain(e.features[0].properties.id));
   map.on('click', 'station-hit', (e) => { if (!map.queryRenderedFeatures(e.point, { layers: ['train-dot'] }).length) openStation(e.features[0].properties.id); });
   for (const l of ['train-dot', 'station-hit']) { map.on('mouseenter', l, () => map.getCanvas().style.cursor = 'pointer'); map.on('mouseleave', l, () => map.getCanvas().style.cursor = ''); }
-  await boot();
+  map.on('moveend', () => { dirty = true; });
+  await booted;
   requestAnimationFrame(frame);
-});
+}
+start();
 function setTheme(next) {
   theme = next; localStorage.setItem('trains-theme', theme);
   document.body.classList.toggle('dark', theme === 'dark'); paintChrome();
   document.getElementById('theme').setAttribute('aria-label', theme === 'dark' ? 'Switch to light map' : 'Switch to dark map');
   psFrame.src = psSrc(); psLoaded = false;
   if (!routesData) return; // still loading; the first style load picks the theme up
-  map.once('style.load', addAppLayers);
+  map.once('style.load', () => { addAppLayers(); dirty = true; });
   map.setStyle(styleUrl(), { diff: false });
 }
 document.getElementById('theme').addEventListener('click', () => setTheme(theme === 'dark' ? 'light' : 'dark'));
 
 
 // ---- animation ----
-let last = performance.now();
+// Where each train is gets worked out every frame (cheap), but the map is only given new data, and so
+// only redraws, when the picture would actually differ: a train on screen has moved a visible fraction
+// of a pixel, one is fading in, trains arrived or left, or the view changed. Zoomed out to the region a
+// train takes seconds to cross a pixel, so the map redraws about once a second instead of 60 times;
+// zoomed in on a moving train it still updates as often as that train needs.
+const PUSH_PX = 0.3; // how far a train may drift on screen before the map is updated
+const TRAIL_PAD_DEG = 0.25; // trails are drawn for trains in view plus this margin (a trail is at most ~12 km long)
+let last = performance.now(), shownCount = -1, hadTrails = false;
+const countEl = document.getElementById('count');
 function frame(t) {
   const dt = Math.min(0.25, (t - last) / 1000); last = t;
-  const feats = [], trails = []; const n = now();
-  for (const [id, tr] of trains) {
-    const s = tr.s; const l = lines.get(s.shape);
-    let coord;
-    if (l && s.plan) {
+  const n = now(), bounds = map.getBounds(), w = bounds.getWest(), e = bounds.getEast(), so = bounds.getSouth(), no = bounds.getNorth();
+  const pxPerDeg = (512 * 2 ** map.getZoom()) / 360;
+  let push = dirty;
+  for (const tr of trains.values()) {
+    const s = tr.s; const l = s.plan ? lineOf(s.shape) : undefined;
+    if (l) {
       const target = distanceAt(s.plan, n);
       if (tr.shown === null) tr.shown = target;
       const r = smoothStep(tr.shown, target, dt);
       if (r.snapped) tr.fade = 0; tr.shown = r.d;
-      coord = pointAt(l, tr.shown);
-      const ahead = pointAt(l, tr.shown + 60), behind = pointAt(l, tr.shown - 60);
-      if (ahead[0] !== behind[0] || ahead[1] !== behind[1]) tr.bearing = bearingOf(behind, ahead);
-      const back = trailBack(tr, s);
-      if (back > 30) trails.push({ type: 'Feature', properties: {}, geometry: { type: 'LineString', coordinates: sliceLine(l, tr.shown - back, tr.shown) } });
-    } else if (!Number.isNaN(s.lat)) coord = [s.lon, s.lat];
-    else continue;
-    tr.fade = Math.min(1, (tr.fade ?? 1) + dt * 2);
-    const lc = lateClass(s), alert = lc === 'late' || lc === 'bad';
-    const icon = `train|${s.color}|${alert ? STATUS_COLOR[lc] : ''}|${s.source === 'scheduled' ? 's' : ''}|${theme}`;
-    if (!map.hasImage(icon)) addTrainIcon(icon); // add before use, so new icons draw on the first frame
-    feats.push({ type: 'Feature', properties: { id, color: s.color, status: STATUS_COLOR[lc], alert, scheduled: s.source === 'scheduled', opacity: tr.fade, label: s.trainNumber, icon, bearing: tr.bearing ?? s.bearing ?? 0 }, geometry: { type: 'Point', coordinates: coord } });
+      tr.coord = pointAt(l, tr.shown); tr.line = l;
+    } else if (!Number.isNaN(s.lat)) { tr.coord = [s.lon, s.lat]; tr.line = null; }
+    else { tr.coord = null; continue; }
+    if ((tr.fade ?? 1) < 1) { tr.fade = Math.min(1, tr.fade + dt * 2); push = true; }
+    if (push) continue;
+    const c = tr.coord, p = tr.pushed;
+    if (!p) push = true;
+    // 1.45 ~ 1/cos(46 deg): a degree of latitude is that much taller than a degree of longitude on this map
+    else if (c[0] >= w && c[0] <= e && c[1] >= so && c[1] <= no && Math.max(Math.abs(c[0] - p[0]), Math.abs(c[1] - p[1]) * 1.45) * pxPerDeg >= PUSH_PX) push = true;
   }
-  map.getSource('train-trails')?.setData({ type: 'FeatureCollection', features: trails });
-  map.getSource('live-trains')?.setData({ type: 'FeatureCollection', features: feats });
-  document.getElementById('count').textContent = feats.length;
+  if (push && map.getSource('live-trains')) {
+    dirty = false;
+    const feats = [], trails = [];
+    for (const [id, tr] of trains) {
+      const s = tr.s, coord = tr.coord; if (!coord) { tr.pushed = null; continue; }
+      const l = tr.line;
+      if (l) {
+        const ahead = pointAt(l, tr.shown + 60), behind = pointAt(l, tr.shown - 60);
+        if (ahead[0] !== behind[0] || ahead[1] !== behind[1]) tr.bearing = bearingOf(behind, ahead);
+        const back = trailBack(tr, s);
+        if (back > 30 && coord[0] >= w - TRAIL_PAD_DEG && coord[0] <= e + TRAIL_PAD_DEG && coord[1] >= so - TRAIL_PAD_DEG && coord[1] <= no + TRAIL_PAD_DEG)
+          trails.push({ type: 'Feature', properties: {}, geometry: { type: 'LineString', coordinates: sliceLine(l, tr.shown - back, tr.shown) } });
+      }
+      tr.pushed = coord;
+      const lc = lateClass(s), alert = lc === 'late' || lc === 'bad';
+      const icon = `train|${s.color}|${alert ? STATUS_COLOR[lc] : ''}|${s.source === 'scheduled' ? 's' : ''}|${theme}`;
+      if (!map.hasImage(icon)) addTrainIcon(icon); // add before use, so new icons draw on the first frame
+      feats.push({ type: 'Feature', properties: { id, color: s.color, status: STATUS_COLOR[lc], alert, scheduled: s.source === 'scheduled', opacity: tr.fade ?? 1, label: s.trainNumber, icon, bearing: tr.bearing ?? s.bearing ?? 0 }, geometry: { type: 'Point', coordinates: coord } });
+    }
+    if (trails.length || hadTrails) map.getSource('train-trails')?.setData({ type: 'FeatureCollection', features: trails });
+    hadTrails = trails.length > 0;
+    map.getSource('live-trains').setData({ type: 'FeatureCollection', features: feats });
+    if (feats.length !== shownCount) countEl.textContent = shownCount = feats.length;
+  }
   if (selected?.type === 'train') tickPanel();
   requestAnimationFrame(frame);
 }
@@ -405,12 +516,13 @@ const late = (sec) => sec == null ? '' : Math.abs(sec) < 90 ? 'On time' : sec > 
 async function openTrain(id) {
   const t = await fetch(API + '/api/trains/' + encodeURIComponent(id)).then((r) => r.json());
   const fresh = selected?.id !== id; selected = { type: 'train', id, data: t }; renderTrain(t); panel.style.display = 'block'; if (fresh) panel.scrollTop = 0; loadHistory(t);
-  const l = lines.get(t.shape); if (l) map.easeTo({ center: [t.lon, t.lat], zoom: Math.max(map.getZoom(), 10), duration: 900 });
+  if (haveShape(t.shape)) map.easeTo({ center: [t.lon, t.lat], zoom: Math.max(map.getZoom(), 10), duration: 900 });
 }
 async function refreshPanel() { if (selected?.type === 'train') { const t = await fetch(API + '/api/trains/' + encodeURIComponent(selected.id)).then((r) => r.ok ? r.json() : null); if (t) { selected.data = t; renderTrain(t); loadHistory(t); } } }
 // Amtrak's three-letter codes read well; other railroads' ids are numbers, so use a short name
 const endName = (t, s) => t.operator === 'amtrak' ? s.stationId : (s.name.length > 14 ? s.name.split(/[ -]/)[0] : s.name);
 function renderTrain(t) {
+  selected.pct = null; // the progress bar is redrawn below
   const cls = lateClass(t), first = t.stops[0], lastS = t.stops[t.stops.length - 1];
   const eta = t.next?.eta ? Math.max(0, Math.round((t.next.eta - now()) / 60000)) : null;
   if (!document.getElementById('tp-fig')) {
@@ -474,8 +586,15 @@ function equipmentHtml(t) {
 }
 
 // ---- history (our own recording + the public Amtrak archive) ----
+// The card is redrawn on every feed poll while it is open; the 14-day history behind it changes a few
+// times a day, so one answer is reused for a minute instead of being fetched again every 20 seconds.
+let historyMemo = null;
 async function loadHistory(t, retry = 0) {
-  const h = await fetch(`${API}/api/history/${t.operator}/${encodeURIComponent(t.trainNumber)}`).then((r) => r.json());
+  const hk = `${t.operator}/${encodeURIComponent(t.trainNumber)}`;
+  if (historyMemo?.key !== hk || Date.now() - historyMemo.at > 60000 || retry) historyMemo = { key: hk, at: Date.now(), data: fetch(`${API}/api/history/${hk}`).then((r) => r.json()) };
+  const memo = historyMemo; let h;
+  try { h = await memo.data; } catch (err) { if (historyMemo === memo) historyMemo = null; throw err; }
+  if (h.backfilling && historyMemo === memo) historyMemo = null;
   const el = document.getElementById('history'); if (!el || selected?.id !== t.id) return;
   const fmt = (m) => m == null ? '—' : Math.abs(m) <= 1 ? 'on time' : m > 0 ? `${m} min late` : `${-m} min early`;
   const days = [...h.days].reverse();
@@ -503,8 +622,9 @@ function tickPanel() {
   const t = selected.data, tr = trains.get(t.id); if (!tr || !tr.s.plan) return;
   const first = t.stops.find((s) => s.d >= 0), lastS = [...t.stops].reverse().find((s) => s.d >= 0); if (!first || !lastS) return;
   const p = Math.max(0, Math.min(1, (tr.shown - first.d) / Math.max(1, lastS.d - first.d)));
+  const pct = (p * 100).toFixed(1) + '%'; if (pct === selected.pct) return; selected.pct = pct; // 60 identical style writes a second otherwise
   const bar = document.getElementById('pbar'), dot = document.getElementById('pdot');
-  if (bar) bar.style.width = (p * 100).toFixed(2) + '%'; if (dot) dot.style.left = (p * 100).toFixed(2) + '%';
+  if (bar) bar.style.width = pct; if (dot) dot.style.left = pct;
 }
 const hourLabel = (h) => `${h % 12 || 12} ${h < 12 ? 'AM' : 'PM'}`;
 const OP_LABEL = { amtrak: 'Amtrak', lirr: 'LIRR', mnr: 'Metro-North', njt: 'NJ Transit' };
@@ -570,10 +690,14 @@ results.addEventListener('click', () => { results.style.display = 'none'; });
 // Service worker: offline shell, cached track and stations, last-known trains when the network drops.
 if ('serviceWorker' in navigator && (location.protocol === 'https:' || location.hostname === 'localhost' || location.hostname === '127.0.0.1')) {
   const hadController = !!navigator.serviceWorker.controller;
-  navigator.serviceWorker.register('/sw.js').then((reg) => {
+  // On a first visit the worker downloads the whole app shell again for offline use (about 2 MB before
+  // compression). Start that once the map is up, so it does not compete with the trains for bandwidth.
+  const register = () => navigator.serviceWorker.register('/sw.js').then((reg) => {
     // check for a new version when the app comes back to the foreground (installed apps rarely reload)
     document.addEventListener('visibilitychange', () => { if (!document.hidden) reg.update().catch(() => {}); });
   }).catch((e) => console.warn('service worker', e));
+  let registered = false; const registerOnce = () => { if (!registered) { registered = true; register(); } };
+  if (hadController) registerOnce(); else { map.once('idle', () => setTimeout(registerOnce, 1500)); setTimeout(registerOnce, 20000); }
   navigator.serviceWorker.addEventListener('controllerchange', () => { if (hadController) document.getElementById('update').classList.add('show'); });
   document.getElementById('update-go').addEventListener('click', () => location.reload());
 }

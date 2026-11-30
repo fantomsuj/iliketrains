@@ -65,11 +65,11 @@ On a device, set `TRAINS_SERVER_URL` in `ios/project.yml` (or the `serverURL` us
 ## API
 
 - `GET /api/snapshot` - all trains (summary form) + recent events
-- `WS /live` (or `GET /live/sse`) - `snapshot`, then `trains` (per feed poll: changed + removed) and `event` messages
+- `WS /live` (or `GET /live/sse`) - `snapshot`, then `trains` (per feed poll: changed + removed) and `event` messages; `/live?snapshot=0` skips the opening snapshot for a client that has just fetched `/api/snapshot`
 - `GET /api/trains/:id` - one train with every stop
 - `GET /api/stations`, `GET /api/stations/:hubId/board` - station hubs and their boards
 - `GET /api/search?q=` - trains by number/route, stations by name or Amtrak code
-- `GET /api/routes`, `GET /api/shapes/:key` - route geometry (encoded polylines)
+- `GET /api/routes`, `GET /api/shapes/:key`, `GET /api/shapes?keys=a,b,c` (up to 200 in one response) - route geometry (encoded polylines)
 - `GET /style.json[?tiles=xyz]`, `GET /tiles/trains.pmtiles`, `GET /tiles/{z}/{x}/{y}.mvt` - map
 - `GET /health` - per-feed status, last success, errors, train counts
 

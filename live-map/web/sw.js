@@ -1,6 +1,6 @@
 // Service worker for the installed app.
 //  - App shell (page, MapLibre, icons): precached per version, served cache-first, so the app opens offline.
-//  - Track geometry, stations, map style: served from cache and refreshed in the background.
+//  - Route lines, stations, map style: served from cache and refreshed in the background.
 //  - Live snapshot and train/station details: network first; offline, the last copy, marked with its age.
 //  - Base-map tiles, fonts and sprites: cached as you browse, capped so the cache stays small.
 //  - PMTiles range requests and the live WebSocket pass straight through.
@@ -37,8 +37,10 @@ self.addEventListener('fetch', (e) => {
   }
   if (p.startsWith('/live')) return; // SSE stream
   if (p === '/api/snapshot') { e.respondWith(snapshot(req)); return; }
-  if (p === '/api/routes' || p === '/api/stations' || p.startsWith('/api/shapes/')) { e.respondWith(staleWhileRevalidate(req, DATA, e)); return; }
-  if (p === '/style.json') { e.respondWith(networkFirst(req, DATA, null, 4000)); return; }
+  // Route lines, stations and the map style change rarely: answer from the cache at once and refresh it in
+  // the background, so a returning visitor's map starts without waiting on the network. (Track geometry
+  // for individual trains is kept by the page itself, see loadShapes in index.html.)
+  if (p === '/api/routes' || p === '/api/stations' || p === '/style.json') { e.respondWith(staleWhileRevalidate(req, DATA, e)); return; }
   if (/^\/api\/(trains|stations)\//.test(p) && !p.endsWith('/raw')) { e.respondWith(networkFirst(req, DATA, null, 6000)); return; }
   if (p.startsWith('/api/')) return;
   // base map: vector tiles, glyphs and sprites from the tile host, and z/x/y tiles from our server
