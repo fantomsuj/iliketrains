@@ -23,6 +23,8 @@ export type Broadcast = (msg: { type: string; [k: string]: unknown }) => void;
 interface AdapterHealth { id: string; label: string; enabled: boolean; note?: string; lastOk: number | null; lastError: string | null; trains: number }
 
 const BOARD_PAST_MS = 20 * 60_000, BOARD_AHEAD_MS = 3 * 3600_000;
+// built once: constructing an Intl formatter costs far more than using it, and station stats format every departure
+const HOUR_NY = new Intl.DateTimeFormat('en-US', { timeZone: 'America/New_York', hour: 'numeric', hourCycle: 'h23' });
 const capitalise = (s: string) => s.charAt(0).toUpperCase() + s.slice(1);
 
 export function summary(t: TrainState): TrainSummary {
@@ -44,6 +46,8 @@ export class Engine {
   private routes: RouteIndex;
   private schedules = new Map<string, ScheduleAdapter>();
   private polledOnce = new Set<string>();
+  /** Goes up every time the set of trains changes; lets the HTTP layer reuse a serialised snapshot between polls. */
+  revision = 0;
   readonly equipment: TrainTimeEquipment;
   readonly history: HistoryRecorder;
 
@@ -140,12 +144,13 @@ export class Engine {
     }
     this.byAdapter.set(adapterId, seen);
     this.health_.get(adapterId)!.trains = seen.size;
+    this.revision++;
     this.emit({ type: 'trains', operator: adapterId, serverTime: now, trains: changed, removed });
     for (const e of newEvents) this.emit({ type: 'event', serverTime: now, event: e });
   }
 
   snapshot() {
-    return { serverTime: this.clock.now(), demo: config.demo, trains: [...this.trains.values()].map(summary), events: this.events.recent(30) };
+    return { serverTime: this.clock.now(), demo: config.demo, routesVersion: this.routes.file.generatedAt, trains: [...this.trains.values()].map(summary), events: this.events.recent(30) };
   }
 
   train(id: string): (TrainState & { equipment: unknown }) | undefined {
@@ -246,7 +251,7 @@ export class Engine {
     const served = new Set<string>();
     let departures = 0, remaining = 0;
     const perHour = new Array(24).fill(0);
-    const hourOf = (ms: number) => Number(new Intl.DateTimeFormat('en-US', { timeZone: 'America/New_York', hour: 'numeric', hourCycle: 'h23' }).format(new Date(ms)));
+    const hourOf = (ms: number) => Number(HOUR_NY.format(ms));
     for (const m of hub.members) {
       const feed = this.feeds.get(m.operator); if (!feed) continue;
       for (const i of this.tripsAt(m.operator, m.id)) {
@@ -312,7 +317,7 @@ export class Engine {
 
   /** Route lines for the network map (computed offline by the route builder). */
   routeOverview() {
-    return { license: this.routes.file.license,
+    return { license: this.routes.file.license, version: this.routes.file.generatedAt,
       routes: this.routes.file.overview.map((o) => ({ ...o, polyline: this.routes.file.shapes[o.key].polyline })) };
   }
 }
